@@ -4,7 +4,7 @@ A small, in-memory message broker in C for Linux. It is a learning project for *
 
 One project, one implementation that evolves over time. Direction and open items live in the [Roadmap](ROADMAP.md) and the [TODO](TODO.md).
 
-**Status:** specification stage. The docs describe the target. There is no code yet.
+**Status:** the first working broker is implemented (`PUSH`, `POP`, `BPOP`, `QUIT`, limits, graceful shutdown) and is under review. The [Spec](docs/spec.md) is the reference for its behavior.
 
 ## What it is
 
@@ -26,20 +26,23 @@ One project, one implementation that evolves over time. Direction and open items
 | [References](docs/references.md) | Books, source code, and tools. |
 | [AGENTS.md](AGENTS.md) | How the AI agent works on this project. |
 
-## Layout (planned)
+## Layout
 
 ```text
 docs/              design, spec, protocol, testing, references
 src/               C sources: broker core, parser, connection, server
 tests/unit/        C unit tests
 tests/integration/ Python integration tests (uv, pytest, ruff, ty)
+Makefile           build (debug and release) and test targets
 ```
 
-## Quick try (once the server exists)
+## Quick try
 
 ```sh
-make
-./mq-server -p 7878
+make                              # debug build: build/debug/mq-server
+build/debug/mq-server -p 7878     # or: make MODE=release, build/release/mq-server
+make test                         # unit tests and integration tests
+make check-py                     # ruff and ty on the Python tests
 ```
 
 ```text

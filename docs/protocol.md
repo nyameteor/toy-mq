@@ -42,7 +42,7 @@ After a framing error the server cannot tell where the next command begins, so i
 | `BPOP\r\n` | `MSG <n>\r\n<n bytes>\r\n` | Blocks until a message is available. Waiting consumers are served FIFO. |
 | `QUIT\r\n` | `OK`, then the server closes | |
 
-Errors are `ERR <text>\r\n`. An unknown command gets `ERR unknown command` and the connection stays open, because the header line was still framed correctly. Other errors close the connection after the reply: `ERR line too long`, `ERR message too large`, `ERR server busy`, `ERR out of memory`, `ERR too many connections`. During server shutdown a waiting `BPOP` is answered with `ERR shutting down`.
+Errors are `ERR <text>\r\n`. An unknown command gets `ERR unknown command` and the connection stays open, because the header line was still framed correctly. Other errors close the connection after the reply: `ERR line too long`, `ERR bad length` (the `PUSH` length is missing, has extra arguments, or is not made of decimal digits only), `ERR message too large`, `ERR bad payload terminator` (the body is not followed by `\r\n` or `\n`), `ERR server busy`, `ERR out of memory`, `ERR too many connections`. A known command with the wrong arguments (for example `POP 1`) gets `ERR bad arguments` and the connection stays open. During server shutdown a waiting `BPOP` is answered with `ERR shutting down`.
 
 Commands on one connection are handled in order. A client may send several commands without waiting for replies (pipelining). Replies come back in the same order. While a connection is waiting in `BPOP`, the commands it sent after the `BPOP` are held and handled after the `BPOP` is answered.
 

@@ -36,11 +36,13 @@ Three layers. Only the outer one calls into the OS.
 
 The `epoll` calls are used directly by the server layer. There is no backend interface, because there is only one backend.
 
-Suggested source layout, to be adjusted as the code grows:
+Source layout:
 
 ```text
 src/broker.[ch]    broker core
+src/list.h         intrusive circular doubly-linked list
 src/buf.[ch]       growable byte buffer
+src/mem.[ch]       allocation wrapper (failure injection and leak counter for tests)
 src/parser.[ch]    header and body framing, no I/O
 src/conn.[ch]      connection state machine, buffers, reply formatting
 src/server.[ch]    epoll loop, accept, signals
@@ -52,51 +54,63 @@ src/main.c         argument parsing, configuration checks, startup
 ### Broker core
 
 ```c
-typedef struct broker broker_t;
-
-typedef struct {
+/* One malloc per message. `next` links the message into the queue. */
+typedef struct msg {
+    struct msg *next;
     size_t len;
-    unsigned char data[];   /* flexible array member, one malloc per message */
+    unsigned char data[];   /* flexible array member */
 } msg_t;
 
+msg_t *msg_new(size_t len);                 /* NULL if memory ran out */
+void   msg_free(msg_t *m);
+
+/* A consumer parked by BPOP. The caller embeds one in its connection. */
+typedef struct waiter {
+    dlist_t node;
+    void   *owner;
+} waiter_t;
+
+typedef struct broker broker_t;
 typedef enum { BROKER_QUEUED, BROKER_HANDOFF, BROKER_FULL } push_result_t;
 
 broker_t *broker_new(size_t max_messages, size_t max_bytes);
-void      broker_free(broker_t *b);            /* frees queued messages */
+void      broker_free(broker_t *b);         /* frees queued messages */
 
 /* BROKER_QUEUED:  the broker owns m.
  * BROKER_HANDOFF: *waiter is the longest-waiting consumer, already removed
  *                 from the waiter list. The caller passes m to it.
  * BROKER_FULL:    queueing m would exceed max_messages or max_bytes.
  *                 The caller keeps m. */
-push_result_t broker_push(broker_t *b, msg_t *m, void **waiter);
+push_result_t broker_push(broker_t *b, msg_t *m, waiter_t **waiter);
 
 /* POP: returns a message (caller owns it) or NULL if the queue is empty. */
 msg_t *broker_pop(broker_t *b);
 
-/* BPOP: returns a message, or NULL after appending waiter to the waiter list. */
-msg_t *broker_pop_or_wait(broker_t *b, void *waiter);
+/* BPOP: returns a message, or NULL after appending w to the waiter list. */
+msg_t *broker_pop_or_wait(broker_t *b, waiter_t *w);
 
-/* Removes waiter from the waiter list if present. */
-void   broker_cancel_wait(broker_t *b, void *waiter);
+/* Removes w from the waiter list if present. */
+void   broker_cancel_wait(broker_t *b, waiter_t *w);
 
 size_t broker_len(const broker_t *b);       /* queued messages */
 size_t broker_bytes(const broker_t *b);     /* queued payload bytes */
+size_t broker_waiting(const broker_t *b);   /* parked consumers */
 void   broker_check_invariants(const broker_t *b);   /* asserts, debug builds */
 ```
 
-The core treats `waiter` as an opaque token. The server passes its `conn_t *`. The core knows nothing about `max_message_size`: that limit belongs to the framing layer.
+Messages and waiters carry their own list links, so the core **never allocates after `broker_new`**: push, pop, and wait cannot fail for lack of memory. The core knows nothing about `max_message_size`, which belongs to the framing layer, and it never looks inside `waiter_t.owner`. The server stores its `conn_t *` there.
 
 ### Server
 
 ```text
-mq-server [-p port] [-m max_connections] [-c max_queue_messages] [-b max_queue_bytes]
+mq-server [-a addr] [-p port] [-m max_connections] [-c max_queue_messages] [-b max_queue_bytes]
           [-s max_message_size] [-i max_inflight_bytes] [-o out_limit] [-t shutdown_timeout_ms]
 ```
 
 | Option | Name | Default | Meaning |
 |---|---|---|---|
-| `-p` | `port` | 7878 | TCP port. |
+| `-a` | `addr` | 127.0.0.1 | IPv4 address to listen on. |
+| `-p` | `port` | 7878 | TCP port. `0` picks a free port. The server logs `mq-server: listening on ADDR:PORT` to stderr once it is ready. |
 | `-m` | `max_connections` | 256 | Maximum simultaneous connections. |
 | `-c` | `max_queue_messages` | 1024 | Queue length limit, in messages. |
 | `-b` | `max_queue_bytes` | 64 MiB | Limit on the total payload bytes held by queued messages. |
@@ -109,7 +123,7 @@ The defaults are starting points. They are expected to be validated against the 
 
 ## Configuration and resource limits (G)
 
-- **G1.** Every option takes a positive integer. An unknown option or an invalid value prints a message to stderr and exits with status 2.
+- **G1.** Every option except `-a` and `-p` takes a positive integer (`-p` accepts 0). Size options accept a `K`, `M`, or `G` suffix. An unknown option or an invalid value prints a message to stderr and exits with status 2.
 - **G2.** These relations are checked at startup, with exit status 2 and a message on violation:
   - `max_message_size <= max_queue_bytes`, otherwise a maximum-size message could never be queued.
   - `max_message_size <= max_inflight_bytes`, otherwise a maximum-size message could never be received.
@@ -132,7 +146,7 @@ Worst case for payload and buffer memory is about `max_queue_bytes + max_infligh
 Each connection is a small state machine driven by events (readable, writable, error, hang-up). The event loop only translates OS events into calls on it. It is written as an explicit `enum` and a `switch`, not buried in callbacks.
 
 ```c
-typedef enum { CONN_OPEN, CONN_WAITING, CONN_CLOSING } conn_state_t;
+typedef enum { CONN_OPEN, CONN_WAITING, CONN_CLOSING, CONN_CLOSED } conn_state_t;
 ```
 
 ```text
@@ -143,7 +157,7 @@ typedef enum { CONN_OPEN, CONN_WAITING, CONN_CLOSING } conn_state_t;
                  │ QUIT / protocol error / EOF /        │ EOF / error / shutdown
                  │ shutdown                             │  (broker_cancel_wait)
                  ▼                                      │
-            CONN_CLOSING ── out empty ──▶ closed ◀──────┘
+            CONN_CLOSING ─ out empty ─▶ CONN_CLOSED ◀────┘
                  ▲
  any state ──────┘ error, out > out_limit  (closed immediately)
 ```
@@ -153,10 +167,12 @@ Interest set per state:
 | State | `epoll` interest | Why |
 |---|---|---|
 | `CONN_OPEN` | `EPOLLIN`, plus `EPOLLOUT` only if `out` is non-empty | `EPOLLOUT` with nothing to write makes the loop spin. |
-| `CONN_WAITING` | `EPOLLIN` (input is buffered, not parsed), plus `EPOLLOUT` if needed | Watching the socket is what detects a waiter that disconnected. |
+| `CONN_WAITING` | `EPOLLIN` (input is buffered, not parsed) and `EPOLLRDHUP`, plus `EPOLLOUT` if needed | Watching the socket is what detects a waiter that disconnected. |
 | `CONN_CLOSING` | `EPOLLOUT` only | Flush the remaining replies, then close. No more input is read. |
 
-`EPOLLRDHUP` is requested in `CONN_OPEN` and `CONN_WAITING`. `EPOLLERR` and `EPOLLHUP` are always reported.
+`EPOLLRDHUP` is requested only in `CONN_WAITING`. In `CONN_OPEN` an EOF is found by `read` returning 0, after the buffered commands have been handled (C7). `EPOLLERR` and `EPOLLHUP` are always reported.
+
+`CONN_CLOSED` means the connection is finished and waits only to be reaped. A failing handler never frees the connection it is running on. It marks the connection `CONN_CLOSED`, removes it from the waiter and pending lists, and queues it on a closed list. The server frees it at the end of the loop iteration, so a later event for the same connection in the same `epoll_wait` batch cannot touch freed memory.
 
 ## Behavior
 
@@ -193,9 +209,9 @@ Interest set per state:
 - **B1.** If the queue is non-empty, `BPOP` behaves like `POP`.
 - **B2.** On an empty queue, `BPOP` calls `broker_pop_or_wait(b, conn)` and the connection moves to `CONN_WAITING`. The connection stays in the event loop.
 - **B3.** Waiters are served in FIFO order: a `PUSH` goes to the longest-waiting consumer.
-- **B4.** A `PUSH` that returns `BROKER_HANDOFF` never enters the queue. The server appends `MSG ...` to the waiter's `out`, frees the message, moves the waiter to `CONN_OPEN`, and marks it pending if it has buffered input. The pusher gets `OK`.
+- **B4.** A `PUSH` that returns `BROKER_HANDOFF` never enters the queue. The server appends `MSG ...` to the waiter's `out`, frees the message, moves the waiter to `CONN_OPEN`, and always puts it on the pending list, so that its reply is flushed and its buffered input (if any) is run. The pusher gets `OK`.
 - **B5.** If any consumer is waiting, the queue is empty. Hence `POP` never takes a message meant for a waiter.
-- **B6.** Pending connections are processed after the current event, never from inside another connection's handler. No handler runs re-entrantly.
+- **B6.** Pending connections are processed after the current event, never from inside another connection's handler. No handler runs re-entrantly. For a handed-off waiter, "processed" means: run buffered commands, flush `out`, and update the `epoll` interest set (`EPOLLOUT` is only set from there).
 - **B7.** A waiter that closed or reset is removed from the waiter list (rules C8 and C9) before any later `PUSH`, so a later `PUSH` goes to the next waiter or into the queue. The server cannot know about a disconnect it has not yet been told about by the kernel. Such a message is lost under Q4.
 - **B8.** In `CONN_WAITING`, bytes are read into `in` but not parsed, up to 64 KiB. Past that, the server stops asking for `EPOLLIN` and TCP flow control pushes back on the client. `EPOLLRDHUP`, `EPOLLERR`, and `EPOLLHUP` are still reported, so a disconnect is noticed.
 
@@ -251,7 +267,7 @@ Formal model checking is deferred. Until then, the broker uses two cheap checks.
 
 Ownership (Q3) is checked by ASan, UBSan, and leak checks in the tests, not by assertions.
 
-**Legal transitions.** All state changes go through one function. In debug builds it asserts that the change is one of `OPEN → WAITING`, `WAITING → OPEN`, `OPEN → CLOSING`, `WAITING → CLOSING` (shutdown only), or a close from any state. Anything else is a bug.
+**Legal transitions.** All state changes go through one function. In debug builds it asserts that the change is one of `OPEN → WAITING`, `WAITING → OPEN`, `OPEN → CLOSING`, `WAITING → CLOSING` (EOF, shutdown), or `→ CLOSED` from any state except `CLOSED`. Anything else is a bug.
 
 ## Test scenarios
 

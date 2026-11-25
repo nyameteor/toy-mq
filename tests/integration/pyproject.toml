@@ -1,0 +1,37 @@
+[project]
+name = "toy-mq-integration-tests"
+version = "0.0.0"
+description = "Integration tests for mq-server. They talk to a real server process over TCP."
+requires-python = ">=3.11"
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "pytest-timeout>=2.3",
+    "ruff>=0.8",
+    "ty",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["."]
+timeout = 60
+addopts = "-ra"
+markers = [
+    "stress: many clients or a lot of data. Deselect with -m 'not stress' for a fast loop.",
+    "signals: needs permission to send signals to the server process.",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "PL"]
+ignore = ["PLR2004", "PLR0913"]
+
+[tool.ty.environment]
+python-version = "3.11"
+
+[tool.ruff.lint.isort]
+known-first-party = ["conftest", "mqclient"]

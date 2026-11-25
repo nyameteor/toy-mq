@@ -56,3 +56,10 @@ dkms.conf
 
 # Local development files
 .dev/
+
+# Build and tooling output
+build/
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
